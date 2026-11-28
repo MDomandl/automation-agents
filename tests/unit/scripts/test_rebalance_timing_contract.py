@@ -142,6 +142,7 @@ def test_real_runner_pending_execution_and_next_invocation_are_distinct(runtime,
     assert proposal["target_weights"] == {"AAA": 1.0}
     assert proposal["decision_confirmed"] is False
     assert proposal["execution_date"] == r.execution
+    assert all(proposal.get(field) is None for field in ("turnover_d4", "cost_d4_estimate", "cost_booked"))
     assert all(date == r.signal for _, date in r.calls)
     assert before_execution.store.load_latest_positions_snapshot().as_of == pd.Timestamp("2025-06-30")
 
@@ -157,6 +158,171 @@ def test_real_runner_pending_execution_and_next_invocation_are_distinct(runtime,
     r.runner(folder, "2025-07-08").run()
     assert len(r.calls) == call_count
     assert len(r.bundles(folder, "RUN")) == 1
+
+
+@pytest.mark.parametrize("kind", ["RUN", "BT"])
+@pytest.mark.parametrize("field,value", [
+    ("friction_eps", -0.1), ("friction_eps", None), ("max_turnover_cap", float("nan")),
+    ("cost_bps", float("inf")), ("slippage_bps", "invalid"),
+])
+def test_invalid_trade_parameter_is_not_a_confirmed_event(runtime, modules, tmp_path, kind, field, value):
+    r = runtime
+    folder = tmp_path / kind
+    instance = r.runner(folder, r.signal, available=r.execution) if kind == "RUN" else r.tester(folder, r.execution)
+    object.__setattr__(instance.cfg, field, value)
+    with pytest.raises(modules.core_calc.DataQualityError, match="INVALID_TRADE_PARAMETER"):
+        instance.run()
+    failure = json.loads((folder / f"{kind}_data_quality_invalid.json").read_text(encoding="utf-8"))
+    assert failure["diagnostics"][0]["field"] == field
+    assert failure["decision_confirmed"] is False
+    assert not r.bundles(folder, kind)
+    assert not list(folder.glob("*timing_pending*"))
+    assert not list(folder.glob("*_trades.csv"))
+
+
+@pytest.mark.parametrize("kind", ["RUN", "BT"])
+@pytest.mark.parametrize("target,error", [
+    ({"AAA": float("nan")}, "INVALID_TRADE_WEIGHT"),
+    ({}, "INVALID_TARGET_BUDGET"),
+    ({"AAA": 0.8}, "INVALID_TARGET_BUDGET"),
+    ({"AAA": 0.8, "BBB": 0.8}, "INVALID_TARGET_BUDGET"),
+    ({"AAA": 0.5, "aaa": 0.5}, "INVALID_TRADE_TICKER"),
+])
+def test_invalid_target_weight_cannot_be_confirmed(runtime, modules, tmp_path, monkeypatch, kind, target, error):
+    r = runtime
+    folder = tmp_path / kind
+    instance = r.runner(folder, r.signal, available=r.execution) if kind == "RUN" else r.tester(folder, r.execution)
+    module = modules.runner if kind == "RUN" else modules.backtest
+    monkeypatch.setattr(module, "calculate_portfolio", lambda *a, **kw: (target, pd.Series(dtype=float)))
+    with pytest.raises(modules.core_calc.DataQualityError, match=error):
+        instance.run()
+    assert not r.bundles(folder, kind)
+    assert not list(folder.glob("*_trades.csv"))
+
+
+def test_explicit_cash_makes_shared_turnover_and_cost_estimate_comparable(runtime, tmp_path):
+    r = runtime
+    bt_dir, run_dir = tmp_path / "bt", tmp_path / "run"
+    tester = r.tester(bt_dir, r.execution)
+    runner = r.runner(run_dir, r.signal, available=r.execution)
+    runner.store.save_positions(pd.DataFrame({
+        "as_of": ["2025-06-30"], "ticker": ["CASH"], "weight": [1.0],
+    }), signal_as_of="2025-06-27")
+    for instance in (tester, runner):
+        for field, value in (("max_turnover_cap", 0.2), ("cost_bps", 20), ("slippage_bps", 10)):
+            object.__setattr__(instance.cfg, field, value)
+        instance.run()
+    bt, = r.bundles(bt_dir, "BT")
+    run, = r.bundles(run_dir, "RUN")
+    assert bt["new_weights"] == run["new_weights"] == {"AAA": 1.0}
+    assert bt["turnover_d4"] == run["turnover_d4"] == 1.0
+    assert bt["cost_d4_estimate"] == run["cost_d4_estimate"] == pytest.approx(0.003)
+    assert bt["cost_booked"] == pytest.approx(0.0006)
+    assert run["cost_booked"] is None
+
+
+def test_identical_inputs_apply_friction_before_bt_and_runner_turnover(runtime, tmp_path):
+    r = runtime
+    prices = r.prices.copy()
+    prices.loc["2025-07-08":, "BBB"] *= 2
+    r.install(prices)
+    bt_dir, run_dir = tmp_path / "bt", tmp_path / "run"
+    tester = r.tester(bt_dir, "2025-07-15")
+    runner = r.runner(run_dir, "2025-07-11", available="2025-07-14")
+    runner.store.save_positions(pd.DataFrame({
+        "as_of": ["2025-07-07"], "ticker": ["aaa"], "allocation_pct": [100.0],
+    }), signal_as_of=r.signal)
+    object.__setattr__(runner.cfg, "dump_friction_debug", True)
+    for instance in (tester, runner):
+        for field, value in (("top_k", 2), ("max_active_names", 2), ("min_price", 150.0), ("friction_eps", 0.6)):
+            object.__setattr__(instance.cfg, field, value)
+        instance.run()
+    first, second = r.bundles(bt_dir, "BT")
+    current, = r.bundles(run_dir, "RUN")
+    assert first["new_weights"] == second["old_weights"] == current["old_weights"] == {"AAA": 1.0}
+    assert second["new_weights"] == current["new_weights"] == {"AAA": 1.0}
+    assert second["turnover_d4"] == current["turnover_d4"] == 0.0
+    assert second["cost_booked"] == 0.0
+    trace = pd.read_csv("aktien_oop/debug/RUN_friction_2025-07-11.csv", index_col="ticker")
+    assert trace["target_weight_before_friction"].to_dict() == {"AAA": 0.5, "BBB": 0.5}
+    assert trace["weight_after_friction"].to_dict() == {"AAA": 1.0, "BBB": 0.0}
+    assert set(trace["friction_action"]) == {"suppressed_exact"}
+
+
+def test_bt_unconfirmed_execution_books_no_trade_cost(runtime, tmp_path):
+    folder = tmp_path / "bt"
+    tester = runtime.tester(folder, "2025-07-06")
+    tester.cfg.cost_bps = 20
+    tester.cfg.slippage_bps = 10
+    tester.run()
+    proposal = json.loads((folder / f"BT_timing_pending_{runtime.signal}.json").read_text(encoding="utf-8"))
+    assert proposal["decision_confirmed"] is False
+    assert all(proposal.get(field) is None for field in ("turnover_d4", "cost_d4_estimate", "cost_booked"))
+    assert not runtime.bundles(folder, "BT")
+    for path in folder.glob("*_trades.csv"):
+        assert pd.read_csv(path, comment="#").empty
+
+
+def test_bt_d4_cash_basis_tracks_confirmed_liquidation_and_reentry(runtime, tmp_path, monkeypatch):
+    folder = tmp_path / "bt"
+    tester = runtime.tester(folder, "2025-07-29")
+    tester.cfg.cost_bps = 30
+    actions = {"2025-07-11": "SELL", "2025-07-18": "HOLD"}
+
+    def regime(_cfg, as_of):
+        action = actions.get(as_of, "PROCEED")
+        return {"ok": action == "PROCEED", "action": action, "status": "valid"}
+
+    monkeypatch.setattr(tester.data, "regime_decision", regime)
+    tester.run()
+    trades = pd.read_csv(next(folder.glob("*_trades.csv")), comment="#")
+    assert trades["signal_as_of"].tolist() == ["2025-07-03", "2025-07-11", "2025-07-18", "2025-07-25"]
+    assert trades["turnover_d4"].tolist() == [1.0, 1.0, 0.0, 1.0]
+    assert trades["cost_d4_estimate"].tolist() == pytest.approx([0.003, 0.003, 0.0, 0.003])
+    assert trades.loc[2, "trade_cost"] == 0.0
+    assert set(trades["cost_booking_method"]) == {"legacy_capped_turnover"}
+
+
+def test_runner_can_confirm_unmodified_pending_weights_with_old_ticker_spelling(runtime, tmp_path):
+    r = runtime
+    folder = tmp_path / "run"
+    runner = r.runner(folder, r.signal)
+    runner.store.save_positions(pd.DataFrame({
+        "as_of": ["2025-06-30"], "ticker": ["aaa"], "allocation_pct": [100.0],
+    }), signal_as_of="2025-06-27")
+    runner.run()
+    path = folder / f"RUN_timing_pending_{r.signal}.json"
+    proposal = json.loads(path.read_text(encoding="utf-8"))
+    proposal["old_weights"] = {"aaa": 1.0}
+    proposal["target_weights"] = {"aaa": 1.0}
+    path.write_text(json.dumps(proposal), encoding="utf-8")
+    r.runner(folder, r.signal, available=r.execution).run()
+    bundle, = r.bundles(folder, "RUN")
+    assert bundle["old_weights"] == bundle["new_weights"] == {"AAA": 1.0}
+    assert bundle["turnover_raw"] == bundle["turnover_d4"] == 0.0
+
+
+@pytest.mark.parametrize("lines", [
+    "AAA,0.9,90\nBBB,nan,10\n",
+    "AAA,inf,90\n",
+    "AAA,-0.1,90\n",
+    "AAA,0.8,80\n",
+    "AAA,0.8,80\naaa,0.2,20\n",
+])
+def test_invalid_previous_snapshot_is_not_cleaned_into_another_portfolio(runtime, modules, tmp_path, lines):
+    r = runtime
+    folder = tmp_path / "run"
+    runner = r.runner(folder, r.signal, available=r.execution)
+    runner.store.save_positions(pd.DataFrame({
+        "as_of": ["2025-06-30"], "ticker": ["AAA"], "weight": [1.0],
+    }), signal_as_of="2025-06-27")
+    rows = "".join(f"2025-06-30,{row}\n" for row in lines.splitlines())
+    runner.store.positions_path.write_text("as_of,ticker,weight,allocation_pct\n" + rows, encoding="utf-8")
+    before = runner.store.positions_path.read_bytes()
+    with pytest.raises(modules.core_calc.DataQualityError, match="INVALID_(TRADE_WEIGHT|SNAPSHOT_TICKER|SNAPSHOT_BUDGET)"):
+        runner.run()
+    assert runner.store.positions_path.read_bytes() == before
+    assert not r.bundles(folder, "RUN")
 
 
 @pytest.mark.parametrize("kind", ["RUN", "BT"])

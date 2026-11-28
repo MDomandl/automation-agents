@@ -185,7 +185,7 @@ def test_runner_run_computes_turnover_in_decision_bundle(
     previous = {"AAA": 1.0}
     target = {"AAA": 0.4, "BBB": 0.6}
     results = []
-    for cap in (base_cfg.max_turnover_cap, 1.0):
+    for cap in (base_cfg.max_turnover_cap, 0.0, 1.0):
         out = tmp_path / f"runner-{cap}"
         cfg = replace(
             base_cfg,
@@ -221,16 +221,21 @@ def test_runner_run_computes_turnover_in_decision_bundle(
         bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
         assert bundle["first_run_no_prev_state"] is False
         assert bundle["turnover_raw"] == pytest.approx(0.6)
-        assert bundle["turnover_eff"] == pytest.approx(min(0.6, cap))
+        assert bundle["turnover_eff"] == pytest.approx(min(0.6, cap) if cap else 0.6)
+        assert bundle["turnover_d4"] == pytest.approx(0.6)
+        assert bundle["cost_d4_estimate"] == 0.0
+        assert bundle["cost_booked"] is None
         assert bundle["old_weights"] == previous
         assert bundle["new_weights"] == target
         positions = runner.store.load_positions_snapshot_before("2026-01-01").positions
         results.append((bundle, positions))
 
-    pd.testing.assert_frame_equal(results[0][1], results[1][1])
-    assert _build_weight_change_proposals(previous, results[0][0]["new_weights"]) == (
-        _build_weight_change_proposals(previous, results[1][0]["new_weights"])
-    )
+    proposals = _build_weight_change_proposals(previous, target)
+    assert [row["ticker"] for row in proposals["buy"]] == ["BBB"]
+    assert [row["ticker"] for row in proposals["sell"]] == ["AAA"]
+    for bundle, positions in results:
+        pd.testing.assert_frame_equal(results[0][1], positions)
+        assert _build_weight_change_proposals(previous, bundle["new_weights"]) == proposals
 
 
 def test_backtester_run_computes_turnover_costs_and_equity(
@@ -242,7 +247,7 @@ def test_backtester_run_computes_turnover_costs_and_equity(
     # Two rebalances exercise a genuine old/new transition after initial entry.
     monkeypatch.setattr(backtest, "rebal_dates", lambda *args: list(dates[-3:-1]))
     results = []
-    for cap in (base_cfg.max_turnover_cap, 1.0):
+    for cap in (base_cfg.max_turnover_cap, 0.0, 1.0):
         out = tmp_path / f"bt-{cap}"
         cfg = replace(
             base_cfg,
@@ -277,16 +282,59 @@ def test_backtester_run_computes_turnover_costs_and_equity(
         trades = pd.read_csv(f"{prefix}_trades.csv", comment="#")
         positions = pd.read_csv(f"{prefix}_positions.csv", comment="#")
         equity = pd.read_csv(f"{prefix}_equity_curve.csv", comment="#")
-        expected_turnover = [min(0.5, cap), min(0.6, cap)]
+        expected_turnover = [min(0.5, cap), min(0.6, cap)] if cap else [0.5, 0.6]
         assert trades["turnover"].tolist() == pytest.approx(expected_turnover)
         expected_cost = [value * 30.0 / 10000.0 for value in expected_turnover]
         assert trades["trade_cost"].tolist() == pytest.approx(expected_cost)
+        assert trades["turnover_d4"].tolist() == pytest.approx([1.0, 0.6])
+        assert trades["cost_d4_estimate"].tolist() == pytest.approx([0.003, 0.0018])
         assert equity["equity"].iloc[-1] == pytest.approx(
             (1.0 - expected_cost[0]) * (1.0 - expected_cost[1])
         )
         results.append((trades, positions))
 
-    pd.testing.assert_frame_equal(results[0][1], results[1][1])
-    pd.testing.assert_frame_equal(
-        results[0][0][["enter", "exit"]], results[1][0][["enter", "exit"]]
-    )
+    for trades, positions in results:
+        pd.testing.assert_frame_equal(results[0][1], positions)
+        pd.testing.assert_frame_equal(results[0][0][["enter", "exit"]], trades[["enter", "exit"]])
+
+
+@pytest.mark.parametrize(("previous", "target", "expected"), [
+    ({"CASH": 1.0}, {"AAA": 1.0}, 1.0),
+    ({"AAA": 1.0}, {"CASH": 1.0}, 1.0),
+    ({"AAA": 0.6, "CASH": 0.4}, {"AAA": 0.2, "BBB": 0.5, "CASH": 0.3}, 0.5),
+    ({"AAA": 0.6, "CASH": 0.4}, {"CASH": 0.4, "AAA": 0.6}, 0.0),
+    ({"AAA": 0.33, "BBB": 0.33, "CCC": 0.33}, {"AAA": 1.0}, None),
+    ({}, {"AAA": 1.0}, None),
+    (None, {"AAA": 1.0}, None),
+])
+def test_d4_turnover_requires_complete_weight_budgets(m1_isolation, previous, target, expected):
+    core = importlib.import_module("aktien_oop.core_calc")
+    turnover = core.full_budget_turnover(previous, target)
+    cost = core.transaction_cost_rate(turnover, 20, 10)
+    if expected is None:
+        assert turnover is cost is None
+    else:
+        assert turnover == pytest.approx(expected)
+        assert cost == pytest.approx(expected * 0.003)
+
+
+def test_d4_liquidation_and_hold_distinguish_flat_from_unknown(m1_isolation):
+    core = importlib.import_module("aktien_oop.core_calc")
+    assert core.full_budget_turnover({"AAA": 1.0}, {}, action="SELL") == 1.0
+    assert core.full_budget_turnover({}, {}, action="HOLD") == 0.0
+    assert core.full_budget_turnover({}, {}, action="SELL") is None
+    assert core.full_budget_turnover(None, {}, action="SELL") is None
+
+
+def test_friction_boundary_and_normalization_are_separate(m1_isolation):
+    core = importlib.import_module("aktien_oop.core_calc")
+    previous = {"AAA": 0.5, "BBB": 0.25, "CCC": 0.25}
+    target = {"AAA": 0.4375, "BBB": 0.375, "CCC": 0.1875}
+    settings = core.CalcParams(as_of="2025-07-03", period="100d", adjusted=True,
+                               score_days=63, vol_days=10, friction_eps=0.125)
+    intermediate = {}
+    final = core._apply_friction_eps(target, previous, settings, before_normalization=intermediate)
+    # AAA and CCC are strictly below the threshold. BBB is exactly at it.
+    assert intermediate == {"AAA": 0.5, "BBB": 0.375, "CCC": 0.25}
+    assert final == pytest.approx({ticker: weight / 1.125 for ticker, weight in intermediate.items()})
+    assert final["AAA"] != previous["AAA"]
