@@ -147,6 +147,8 @@ def m1_isolation(monkeypatch, tmp_path):
     data_roots = [
         ai / "aktien_oop" / name for name in ("data_cache", "debug", "decisions", "dumps")
     ] + [repo / name for name in ("data", "portfolios", "reports", "aktien_oop")]
+    # This sensitive path is protected even in a clean companion checkout.
+    data_roots.append(ai / "aktien_oop/portfolio_positions.csv")
     data_roots += list((ai / "aktien_oop").glob("*.csv"))
     protected = [
         ai / "aktien_oop/backtest_config.toml",
