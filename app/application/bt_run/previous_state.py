@@ -13,6 +13,8 @@ class RunnerPreviousSeedRequest:
     runner_cwd: str | Path | None
     runner_as_of: str
     decisions_dir: Path | None
+    backtest_save_dir: Path | None = None
+    runner_save_dir: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)

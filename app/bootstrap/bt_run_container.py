@@ -14,6 +14,7 @@ from app.infrastructure.storage.decision_bundle_store import FileDecisionBundleS
 from app.infrastructure.storage.portfolio_store_previous_state_seeder import (
     PortfolioStorePreviousStateSeeder,
 )
+from app.domain.bt_run.price_package import PricePackagePin
 from app.tools.compare.compare_all_runs_tool import CompareAllRunsTool
 from app.tools.compare.compare_config_tool import CompareConfigTool
 from app.tools.compare.compare_latest_runs_tool import CompareLatestRunsTool
@@ -21,10 +22,12 @@ from app.tools.process.run_backtest_tool import RunBacktestTool
 from app.tools.process.run_runner_tool import RunRunnerTool
 
 
-def build_bt_run_agent(decisions_dir: str | Path) -> BtRunAgent:
+def build_bt_run_agent(
+    decisions_dir: str | Path, *, price_package: PricePackagePin | None = None
+) -> BtRunAgent:
     process_runner = SubprocessRunner()
 
-    store = FileDecisionBundleStore(decisions_dir)
+    store = FileDecisionBundleStore(decisions_dir, price_package=price_package)
     compare_use_case = CompareLatestRunsUseCase(store)
     compare_all_use_case = CompareAllRunsUseCase(store)
 

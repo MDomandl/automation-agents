@@ -7,6 +7,7 @@ import json
 import math
 import re
 import shutil
+import stat
 import sys
 import tomllib
 from dataclasses import dataclass, replace
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from app.agents.bt_run_agent import BtRunAgentInput, BtRunCompareInput
 from app.bootstrap.bt_run_container import build_bt_run_agent
+from app.domain.bt_run.price_package import PricePackagePin
 from app.domain.bt_run.run_context import CompareMode, RunContext, RunnerMode, RunProfile
 from app.domain.bt_run.run_result import RunResult, StepResult
 from app.tools.process.run_backtest_tool import RunBacktestToolInput
@@ -174,9 +176,13 @@ def _subtract_months(value: date, months: int) -> date:
 def build_run_context(
     profile: RunProfile,
     runner_mode: RunnerMode = RunnerMode.ANALYSIS,
+    *,
+    offline_output_root: Path | None = None,
 ) -> RunContext:
-    ai_agents_dir = Path(
-        r"D:\Users\doman\Documents\OneDrive\Dokumente\Programmierung\Projekte\AiAgents"
+    ai_agents_dir = (
+        Path(__file__).resolve().parents[2] / "AiAgents"
+        if offline_output_root is not None else
+        Path(r"D:\Users\doman\Documents\OneDrive\Dokumente\Programmierung\Projekte\AiAgents")
     )
     aktien_oop_dir = ai_agents_dir / "aktien_oop"
 
@@ -185,8 +191,13 @@ def build_run_context(
     run_id = now.strftime("%Y%m%d_%H%M%S")
     run_label = f"{now.strftime('%Y-%m-%d_%H-%M-%S')}_{profile.value}_{runner_mode.value}"
 
-    output_dir = ai_agents_dir / "automation_runs" / run_label
-    decisions_dir = aktien_oop_dir / "decisions" / run_id
+    if offline_output_root is None:
+        output_dir = ai_agents_dir / "automation_runs" / run_label
+        decisions_dir = aktien_oop_dir / "decisions" / run_id
+    else:
+        run_label += f"_offline_{now.microsecond:06d}"
+        output_dir = offline_output_root / run_label
+        decisions_dir = output_dir / "decisions"
 
     backtest_config_path = aktien_oop_dir / "backtest_config.toml"
     runner_config_path = aktien_oop_dir / "configs" / "runner_config.toml"
@@ -288,6 +299,8 @@ def build_run_manifest(
         },
     }
     manifest.update(_strategy_profile_manifest_fields(strategy_profile))
+    if result.price_package is not None:
+        manifest["price_package"] = result.price_package
     return manifest
 
 
@@ -344,6 +357,10 @@ def copy_referenced_backtest_artifacts(context: RunContext, result: RunResult) -
         if not source_path.is_absolute():
             source_path = context.ai_agents_dir / source_path
         if not source_path.exists() or not source_path.is_file():
+            continue
+
+        if source_path.resolve().is_relative_to(context.output_dir.resolve()):
+            copied[label] = str(source_path)
             continue
 
         try:
@@ -419,9 +436,48 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--phase-name",
         help="Optional descriptive market phase name for reports and manifest metadata.",
     )
+    parser.add_argument("--price-package", type=Path, help="Absolute local Datastore V1 package")
+    parser.add_argument("--dataset-id", help="Expected immutable dataset ID for both BT and RUN")
+    parser.add_argument("--offline-output-root", type=Path, help="Research output root inside AiAgents")
     args = parser.parse_args(argv)
     _validate_time_window(args, parser)
+    if (args.price_package is None) != (args.dataset_id is None):
+        parser.error("--price-package and --dataset-id must be supplied together")
+    args.price_package_pin = None
+    if args.price_package is not None:
+        try:
+            args.price_package_pin = PricePackagePin(args.price_package, args.dataset_id)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.runner_mode != RunnerMode.ANALYSIS.value or args.portfolio_file or args.portfolio_name:
+            parser.error("Offline price packages are limited to research analysis without paper portfolio inputs")
+    elif args.offline_output_root is not None:
+        parser.error("--offline-output-root requires a pinned offline price package")
     return args
+
+
+def _offline_output_root(pin: PricePackagePin, override: Path | None) -> Path:
+    checkout = (Path(__file__).resolve().parents[2] / "AiAgents").resolve()
+    if not (checkout / "aktien_oop" / "price_datastore.py").is_file():
+        raise ValueError(f"Offline comparison requires the sibling AiAgents checkout: {checkout}")
+    output = override if override is not None else checkout / "automation_runs"
+    output_bases = (checkout / "automation_runs", checkout / ".venv311")
+    if ".." in output.parts or not any(output.is_relative_to(base) for base in output_bases):
+        raise ValueError("--offline-output-root must be under AiAgents/automation_runs or AiAgents/.venv311")
+    if output.is_relative_to(pin.path.parent):
+        raise ValueError("Offline outputs must stay outside the price package and its parent")
+    for path in (*reversed(output.parents), output):
+        if not path.is_relative_to(checkout):
+            continue
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError(f"Offline output must use a regular directory: {path}")
+    return output
 
 
 def _parse_iso_date(value: str) -> str:
@@ -1087,7 +1143,15 @@ def main() -> None:
             load_portfolio_positions_csv(portfolio_file)
         except PortfolioFileError as exc:
             raise SystemExit(f"error: {exc}") from exc
-    context = build_run_context(profile, runner_mode)
+    pin = args.price_package_pin
+    if pin is None:
+        context = build_run_context(profile, runner_mode)
+    else:
+        try:
+            output_root = _offline_output_root(pin, args.offline_output_root)
+        except ValueError as exc:
+            raise SystemExit(f"error: {exc}") from exc
+        context = build_run_context(profile, runner_mode, offline_output_root=output_root)
     profile_behavior = resolve_profile_behavior(profile)
     context.decisions_dir.mkdir(parents=True, exist_ok=False)
     context.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1107,6 +1171,8 @@ def main() -> None:
     effective_backtest_start = extract_backtest_arg(backtest_profile_args, "--start")
     effective_backtest_end = extract_backtest_arg(backtest_profile_args, "--end")
     explicit_time_window = bool(args.start or args.end or args.phase_name or args.warmup_start)
+    offline_bt_args = ("--save-dir", str(context.output_dir / "backtest")) if pin else ()
+    offline_runner_args = ("--save-dir", str(context.output_dir / "runner")) if pin else ()
 
     print("run_id:", context.run_id)
     print("run_label:", context.run_label)
@@ -1132,7 +1198,10 @@ def main() -> None:
         print("effective_runner_config:", effective_runner_config_path)
     print("decisions dir exists:", context.decisions_dir.exists())
 
-    agent = build_bt_run_agent(context.decisions_dir)
+    agent = (
+        build_bt_run_agent(context.decisions_dir, price_package=pin)
+        if pin else build_bt_run_agent(context.decisions_dir)
+    )
 
     result = agent.execute(
         BtRunAgentInput(
@@ -1140,7 +1209,7 @@ def main() -> None:
                 command=build_backtest_command(
                     config_path=effective_backtest_config_path,
                     decisions_dir=context.decisions_dir,
-                    profile_args=backtest_profile_args,
+                    profile_args=backtest_profile_args + offline_bt_args,
                 ),
                 cwd=context.ai_agents_dir,
                 config_path=effective_backtest_config_path,
@@ -1155,7 +1224,7 @@ def main() -> None:
                     "--decisions-dir",
                     str(context.decisions_dir),
                 )
-                + profile_behavior.runner_extra_args,
+                + profile_behavior.runner_extra_args + offline_runner_args,
                 cwd=context.ai_agents_dir,
                 config_path=effective_runner_config_path,
             ),
@@ -1171,6 +1240,7 @@ def main() -> None:
             explicit_time_window_end=args.end,
             explicit_warmup_start=args.warmup_start,
             explicit_phase_name=args.phase_name,
+            price_package=pin,
         )
     )
     result = replace(
@@ -1297,6 +1367,8 @@ def main() -> None:
         json.dumps(manifest, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+    if pin is not None and not result.success:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ class PortfolioStorePreviousStateSeeder:
                 runner_positions_path=self._infer_runner_positions_path(request),
                 runner_as_of=request.runner_as_of,
                 bt_snapshots=self._load_bt_snapshots(request.decisions_dir),
+                scratch_dir=request.backtest_save_dir,
                 portfolio_store_type=portfolio_store_type,
                 pandas_module=pandas_module,
             )
@@ -68,7 +69,7 @@ class PortfolioStorePreviousStateSeeder:
     def _infer_backtest_positions_path(cls, request: RunnerPreviousSeedRequest) -> Path:
         config = cls._load_toml(request.backtest_config_path)
         save_dir = cls._resolve_path(
-            config.get("save_dir", "aktien_oop"),
+            request.backtest_save_dir or config.get("save_dir", "aktien_oop"),
             base_cwd=request.backtest_cwd,
             config_path=request.backtest_config_path,
         )
@@ -83,7 +84,7 @@ class PortfolioStorePreviousStateSeeder:
     def _infer_runner_positions_path(cls, request: RunnerPreviousSeedRequest) -> Path:
         config = cls._load_toml(request.runner_config_path)
         save_dir = cls._resolve_path(
-            config.get("save_dir", "aktien_oop"),
+            request.runner_save_dir or config.get("save_dir", "aktien_oop"),
             base_cwd=request.runner_cwd,
             config_path=request.runner_config_path,
         )
@@ -167,6 +168,7 @@ class PortfolioStorePreviousStateSeeder:
         bt_snapshots: dict[str, dict[str, float]] | None = None,
         portfolio_store_type: type,
         pandas_module: object,
+        scratch_dir: Path | None = None,
     ) -> RunnerPreviousSeedResult:
         if not bt_snapshots and not bt_positions_path.exists():
             return RunnerPreviousSeedResult(
@@ -177,7 +179,7 @@ class PortfolioStorePreviousStateSeeder:
                 ),
             )
 
-        with tempfile.TemporaryDirectory(prefix="automation-agents-bt-snapshots-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="automation-agents-bt-snapshots-", dir=scratch_dir) as temp_dir:
             bt_store = portfolio_store_type(Path(temp_dir))
             bt_frame = (
                 pandas_module.read_csv(bt_positions_path, comment="#")

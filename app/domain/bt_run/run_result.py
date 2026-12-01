@@ -33,3 +33,4 @@ class RunResult:
     runner_signal_as_of: str | None = None
     runner_execution_date: str | None = None
     runner_decision_paths: tuple[Path, ...] | None = None
+    price_package: dict[str, object] | None = None

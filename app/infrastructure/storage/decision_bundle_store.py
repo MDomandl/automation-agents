@@ -6,6 +6,7 @@ from typing import Optional
 
 from app.application.bt_run.ports import DecisionBundleStorePort
 from app.domain.bt_run.models import RunArtifact
+from app.domain.bt_run.price_package import PricePackagePin, has_confirmed_package
 
 class FileDecisionBundleStore(DecisionBundleStorePort):
     WEIGHT_FIELDS = ("new_weights", "weights", "positions")
@@ -20,8 +21,9 @@ class FileDecisionBundleStore(DecisionBundleStorePort):
     """
 
 
-    def __init__(self, decisions_dir: str | Path):
+    def __init__(self, decisions_dir: str | Path, *, price_package: PricePackagePin | None = None):
         self._decisions_dir = Path(decisions_dir)
+        self._price_package = price_package
 
     def get_latest_pair(self) -> Optional[tuple[str, str]]:
         pairs = self.get_all_pairs()
@@ -58,6 +60,8 @@ class FileDecisionBundleStore(DecisionBundleStorePort):
         with path.open("r", encoding="utf-8") as f:
             payload = json.load(f)
 
+        if self._price_package is not None and not has_confirmed_package(payload, self._price_package):
+            raise ValueError(f"Unverified offline decision bundle: {path.name}")
         source = self._detect_source(payload, path)
         as_of = self._extract_as_of(payload, path)
         weights = self._extract_weights(self, payload)

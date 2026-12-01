@@ -4,8 +4,9 @@ import hashlib
 import json
 import tomllib
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from app.application.bt_run.previous_state import (
     RunnerPreviousSeedRequest,
@@ -13,6 +14,7 @@ from app.application.bt_run.previous_state import (
     RunnerPreviousStateSeeder,
 )
 from app.domain.bt_run.config_compare import ConfigDifference, ConfigDiffSeverity
+from app.domain.bt_run.price_package import PricePackagePin, has_confirmed_package, process_price_package
 from app.domain.bt_run.run_context import CompareMode
 from app.domain.bt_run.run_result import CompareResult, RunResult, StepResult
 from app.tools.compare.compare_all_runs_tool import CompareAllRunsTool, CompareAllRunsToolInput
@@ -47,6 +49,7 @@ class BtRunAgentInput:
     explicit_time_window_end: str | None = None
     explicit_warmup_start: str | None = None
     explicit_phase_name: str | None = None
+    price_package: PricePackagePin | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,24 +102,79 @@ class BtRunAgent:
         self._runner_previous_state_seeder = runner_previous_state_seeder
 
     def execute(self, agent_input: BtRunAgentInput) -> RunResult:
+        pin = agent_input.price_package
+        receipts: dict[str, list[dict]] = {"BT": [], "RUN": []}
+        if any(
+            runner_option(command, flag) is not None
+            for command in (agent_input.backtest_input.command, agent_input.runner_input.command)
+            for flag in ("--price-package", "--dataset-id")
+        ):
+            result = self._rejected_package_setup("Supply one price package pin through BtRunAgentInput")
+        elif pin is None:
+            return self._execute(agent_input, receipts)
+        elif self._decisions_dir is None or not self._decisions_dir.is_dir():
+            result = self._rejected_package_setup("Offline comparison requires a run-specific decisions directory")
+        elif self._bundle_versions("BT") or self._bundle_versions("RUN"):
+            result = self._rejected_package_setup("Offline comparison requires fresh BT and RUN decision bundles")
+        else:
+            agent_input = replace(
+                agent_input,
+                backtest_input=replace(
+                    agent_input.backtest_input,
+                    command=agent_input.backtest_input.command + pin.arguments(),
+                ),
+                runner_input=replace(
+                    agent_input.runner_input,
+                    command=agent_input.runner_input.command + pin.arguments(),
+                ),
+            )
+            result = self._execute(agent_input, receipts)
+        if pin is None:
+            return result
+        return replace(result, price_package={
+            "mode": "offline",
+            "package_path": str(pin.path),
+            "expected_dataset_id": pin.dataset_id,
+            "purpose": "strategy_research",
+            "binding_eligible": False,
+            "status": "verified" if result.compare.success else "blocked",
+            "process_receipts": receipts,
+        })
+
+    @classmethod
+    def _rejected_package_setup(cls, message: str) -> RunResult:
+        return cls._failed_run_result(
+            backtest=StepResult(success=False, message="Backtest not executed"),
+            runner=StepResult(success=False, message="Runner not executed"),
+            compare_message=message,
+            warnings=(f"[ERROR] {message}",),
+        )
+
+    def _execute(self, agent_input: BtRunAgentInput, receipts: dict[str, list[dict]]) -> RunResult:
+        pin = agent_input.price_package
         as_of_resolution = self._resolve_effective_as_of(agent_input)
         config_result, warnings = self._collect_config_warnings(agent_input, as_of_resolution)
 
         bt_before = self._bundle_versions("BT")
         backtest_result = self._run_backtest_tool.execute(agent_input.backtest_input)
 
-        if not backtest_result.success:
+        bt_package_error = self._check_package_receipt(pin, receipts, "BT", backtest_result)
+        if not backtest_result.success or bt_package_error:
+            message = bt_package_error or "Backtest failed"
             return self._failed_run_result(
                 backtest=self._step_result(
                     backtest_result.process_result,
                     success=False,
-                    message="Backtest failed",
+                    message=message,
                 ),
                 runner=StepResult(
                     success=False,
                     message="Runner not executed",
                 ),
-                compare_message="Compare not executed because backtest failed",
+                compare_message=(
+                    f"Compare not executed because {message}" if bt_package_error
+                    else "Compare not executed because backtest failed"
+                ),
                 warnings=warnings,
             )
 
@@ -126,7 +184,17 @@ class BtRunAgent:
             if bt_before.get(path) != version
         }
         current_bt_bundles = self._load_bt_bundles_from_current_run(paths=current_bt_paths)
-        if agent_input.require_bt_bundles_for_compare:
+        if pin is not None:
+            bt_bundle_error = self._check_package_bundles(pin, "BT", current_bt_paths)
+            if bt_bundle_error:
+                return self._failed_run_result(
+                    backtest=self._step_result(backtest_result.process_result, success=False, message=bt_bundle_error),
+                    runner=StepResult(success=False, message="Runner not executed"),
+                    compare_message=bt_bundle_error,
+                    warnings=warnings,
+                )
+            bt_bundles = current_bt_bundles
+        if agent_input.require_bt_bundles_for_compare or pin is not None:
             if not self._phase_bt_as_ofs(agent_input, bt_bundles):
                 message = self._missing_bt_bundles_message(agent_input)
                 return self._failed_run_result(
@@ -159,7 +227,15 @@ class BtRunAgent:
             point_resolution = replace(as_of_resolution, runner_as_of_override=runner_as_of)
             signal = point_resolution.effective_runner_as_of
             bt_bundle = current_bt_bundles.get(signal, {})
-            execution_as_of = self._bt_execution_horizon(bt_bundle)
+            execution_as_of = self._execution_horizon(bt_bundle)
+            if pin is not None and (not execution_as_of or signal not in self._phase_bt_as_ofs(agent_input, current_bt_bundles)):
+                message = f"No confirmed offline BT decision for RUN signal {signal}"
+                return self._failed_run_result(
+                    backtest=self._step_result(backtest_result.process_result, success=True),
+                    runner=StepResult(success=False, message="Runner not executed"),
+                    compare_message=message,
+                    warnings=warnings,
+                )
             expected_signal = signal if signal in bt_bundles else None
             execution_date = bt_bundle.get("execution_date") if execution_as_of else None
             if agent_input.seed_runner_previous_from_backtest:
@@ -185,15 +261,22 @@ class BtRunAgent:
             )
             runner_process_results.append(runner_result.process_result)
 
-            if not runner_result.success:
+            runner_package_error = self._check_package_receipt(pin, receipts, "RUN", runner_result)
+            if pin is not None and runner_result.success and runner_package_error is None:
+                runner_package_error = self._check_package_bundles(pin, "RUN", current_paths, bt_bundle)
+            if not runner_result.success or runner_package_error:
+                message = runner_package_error or f"Runner failed for as_of={runner_as_of or 'config'}"
                 failure = self._failed_run_result(
                     backtest=self._step_result(backtest_result.process_result, success=True),
                     runner=self._step_result(
                         runner_result.process_result,
                         success=False,
-                        message=f"Runner failed for as_of={runner_as_of or 'config'}",
+                        message=message,
                     ),
-                    compare_message="Compare not executed because runner failed",
+                    compare_message=(
+                        f"Compare not executed because {message}" if runner_package_error
+                        else "Compare not executed because runner failed"
+                    ),
                     warnings=warnings,
                 )
                 return replace(
@@ -225,6 +308,68 @@ class BtRunAgent:
             runner_decision_paths=current_paths,
         )
 
+    @staticmethod
+    def _check_package_receipt(pin, receipts, kind, result) -> str | None:
+        if pin is None:
+            return None
+        report = process_price_package(result.process_result.stdout)
+        if report is not None:
+            receipts[kind].append(report)
+        if not result.success:
+            return f"{kind} offline process failed"
+        if not pin.matches(report):
+            return f"{kind} did not verify the pinned offline price package"
+        if kind == "RUN" and report.get("execution_status") == "pending":
+            return "RUN execution remains pending at the D6 observation cutoff"
+        if kind == "RUN" and (report.get("decision_confirmed") is not True
+                              or report.get("execution_status") != "validated_model_close"):
+            return "RUN did not confirm an execution with the pinned offline price package"
+        return None
+
+    @classmethod
+    def _check_package_bundles(cls, pin, kind, paths, bt_bundle=None) -> str | None:
+        if not paths or (kind == "RUN" and not bt_bundle):
+            return f"{kind} produced no confirmed offline decision bundle for the comparison"
+        timing_keys = ("as_of", "signal_as_of", "decision_time", "execution_date",
+                       "execution_time", "execution_available_at")
+        for path in sorted(paths):
+            try:
+                bundle = json.loads(path.read_text(encoding="utf-8"))
+                if (
+                    not has_confirmed_package(bundle, pin)
+                    or not cls._offline_d6_ready(bundle)
+                    or (
+                        bt_bundle is not None
+                        and any(bundle[key] != bt_bundle[key] for key in timing_keys)
+                    )
+                ):
+                    return f"{kind} decision bundle does not confirm the pinned offline prices: {path.name}"
+            except (OSError, ValueError, AttributeError, KeyError):
+                return f"{kind} decision bundle is unreadable: {path.name}"
+        return None
+
+    @classmethod
+    def _offline_d6_ready(cls, bundle: dict) -> bool:
+        horizon = cls._execution_horizon(bundle)
+        if horizon is None:
+            return False
+        try:
+            local = ZoneInfo("America/New_York")
+            signal = date.fromisoformat(bundle["signal_as_of"])
+            execution = date.fromisoformat(bundle["execution_date"])
+            signal_ready = datetime.combine(signal + timedelta(days=1), time.min, tzinfo=local)
+            execution_ready = datetime.combine(execution + timedelta(days=1), time.min, tzinfo=local)
+            runtime = bundle["configuration_evidence"]["runtime"]
+            return (
+                datetime.fromisoformat(bundle["decision_time"]) == signal_ready
+                and datetime.fromisoformat(bundle["execution_time"]).astimezone(local).date() == execution
+                and runtime["execution_available_at"] == bundle["execution_available_at"]
+                and datetime.fromisoformat(bundle["execution_available_at"]) == execution_ready
+                and datetime.fromisoformat(horizon) >= execution_ready
+            )
+        except (ValueError, KeyError, TypeError, OverflowError):
+            return False
+
     def _collect_config_warnings(
         self,
         agent_input: BtRunAgentInput,
@@ -237,7 +382,10 @@ class BtRunAgent:
             agent_input.backtest_input.config_path is not None
             and agent_input.runner_input.config_path is not None
         ):
-            universe_message = self._compare_configured_universes(agent_input)
+            universe_message = (
+                self._compare_configured_universes(agent_input)
+                if agent_input.price_package is None else None
+            )
             if universe_message is not None:
                 warnings.append(universe_message)
 
@@ -341,7 +489,7 @@ class BtRunAgent:
         return bool(payload.get("core", {}).get("execution_as_of") or payload.get("execution_as_of"))
 
     @staticmethod
-    def _bt_execution_horizon(bundle: dict) -> str | None:
+    def _execution_horizon(bundle: dict) -> str | None:
         if bundle.get("execution_status") != "validated_model_close":
             return None
         evidence = bundle.get("configuration_evidence")
@@ -490,6 +638,22 @@ class BtRunAgent:
                 message="[WARN] Runner previous-state seed failed: no seeder configured",
             )
 
+        bt_save_dir = runner_save_dir = None
+        if pin := agent_input.price_package:
+            bt_save_dir = Path(runner_option(agent_input.backtest_input.command, "--save-dir") or ".")
+            runner_save_dir = Path(runner_option(agent_input.runner_input.command, "--save-dir") or ".")
+            run_root = self._decisions_dir.parent
+            if (
+                not (bt_save_dir.is_absolute() and runner_save_dir.is_absolute())
+                or bt_save_dir.parent != run_root or runner_save_dir.parent != run_root
+                or len({bt_save_dir, runner_save_dir, self._decisions_dir}) != 3
+            ):
+                return RunnerPreviousSeedResult(
+                    seeded=False,
+                    message="[WARN] Offline previous-state seed requires isolated BT and RUN save directories",
+                )
+            runner_save_dir /= f"offline-{pin.dataset_id.removeprefix('sha256:')}"
+
         return self._runner_previous_state_seeder.seed(
             RunnerPreviousSeedRequest(
                 backtest_config_path=agent_input.backtest_input.config_path,
@@ -498,6 +662,8 @@ class BtRunAgent:
                 runner_cwd=agent_input.runner_input.cwd,
                 runner_as_of=runner_as_of,
                 decisions_dir=self._decisions_dir,
+                backtest_save_dir=bt_save_dir,
+                runner_save_dir=runner_save_dir,
             )
         )
 
