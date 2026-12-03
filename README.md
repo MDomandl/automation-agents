@@ -4,9 +4,9 @@ This repository contains a reusable architecture for building automation agents.
 
 The goal is to create small, specialized agents that automate recurring tasks while remaining easy to test, extend and maintain.
 
-**Current aktien_oop project status:** see `docs/project-status.md` for the short human entry point to the current state, safe workflow and open boundaries.
+See the [project status](docs/project-status.md) for the current state, safe workflow and open boundaries. For coding sessions, start with [AGENTS.md](AGENTS.md).
 
-The first implemented agent is the **BT/RUN Agent**, which orchestrates the following workflow:
+The local M190 source implements the **BT/RUN Agent** vertical slice, including previous-state seeding through the PortfolioStore snapshot interface. Integration completion and operational approval require separate verification. The agent orchestrates the following workflow:
 
 1. Run the backtester
 2. Run the runner
@@ -17,9 +17,9 @@ The first implemented agent is the **BT/RUN Agent**, which orchestrates the foll
 
 # Architecture
 
-The project follows a layered architecture:
+**Target architecture.** Dependencies point inward from Agent → Tools → Application → Domain. Infrastructure adapters handle side effects at ports and are wired in the bootstrap. See the [development guidelines](docs/dev-guidelines.md#architecture-rules).
 
-Agent → Tools → Application → Domain → Infrastructure
+**Current implementation.** Process tools still import the concrete `SubprocessRunner`, and the BT/RUN Agent performs some filesystem access. See the [project boundary in the sibling checkout](../AiAgents/aktien_oop/docs/architecture.md#verantwortlichkeiten) for details.
 
 Responsibilities:
 
@@ -73,7 +73,6 @@ python scripts/run_bt_run_agent.py
 
 # Planned Agents
 
-- BT/RUN Agent
 - Code Review Agent
 - Theater Organization Agent
 - Automation Agents for personal workflows

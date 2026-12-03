@@ -1,4 +1,12 @@
-SESSION START
+# Historischer Session-Entwurf
+
+Der aktuelle Einstieg für Codex und Claude Code ist [AGENTS.md](../AGENTS.md).
+Zum Projektstand siehe [project-status.md](project-status.md), für die
+Abhängigkeitsrichtung und Tests die [Entwicklungsregeln](dev-guidelines.md).
+
+Der folgende Entwurf dokumentiert die damalige Planung. Der BT/RUN Vertical
+Slice und die Seed-Migration sind im lokalen M190-Quellstand implementiert.
+Integrationsabschluss und Freigabe bleiben separat nachzuweisen.
 
 Kontext:
 Ich entwickle ein Python-Projekt für persönliche Automations-Agenten.
@@ -103,9 +111,9 @@ als Proof of Concept.
 
 ------------------------------------------------
 
-ZIEL DER NÄCHSTEN SCHRITTE
+DAMALIGER IMPLEMENTIERUNGSPLAN
 
-Jetzt soll ein erster **Vertical Slice** implementiert werden.
+Geplant war ein erster **Vertical Slice**.
 
 Schritte:
 
@@ -154,7 +162,3 @@ Fokus liegt auf:
 - klarer Verantwortlichkeit
 
 Nicht auf schneller Implementierung.
-
-------------------------------------------------
-
-Bitte hilf mir beim nächsten sinnvollen Implementierungsschritt.
