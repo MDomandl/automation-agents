@@ -2,15 +2,21 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import sys
 import tempfile
 import tomllib
+from datetime import date
 from pathlib import Path
 
 from app.application.bt_run.previous_state import (
     RunnerPreviousSeedRequest,
     RunnerPreviousSeedResult,
 )
+
+
+class _ConfirmedSnapshotConflict(ValueError):
+    """Confirmed bundles disagree about the state on one execution date."""
 
 
 class PortfolioStorePreviousStateSeeder:
@@ -25,14 +31,22 @@ class PortfolioStorePreviousStateSeeder:
     def seed(self, request: RunnerPreviousSeedRequest) -> RunnerPreviousSeedResult:
         try:
             portfolio_store_type, pandas_module = self._portfolio_store_api(request)
+            signals: dict[str, str] = {}
             return self._seed(
                 bt_positions_path=self._infer_backtest_positions_path(request),
                 runner_positions_path=self._infer_runner_positions_path(request),
                 runner_as_of=request.runner_as_of,
-                bt_snapshots=self._load_bt_snapshots(request.decisions_dir),
+                bt_snapshots=self._load_bt_snapshots(request.decisions_dir, signals=signals),
+                signals=signals,
                 scratch_dir=request.backtest_save_dir,
                 portfolio_store_type=portfolio_store_type,
                 pandas_module=pandas_module,
+            )
+        except _ConfirmedSnapshotConflict as exc:
+            return RunnerPreviousSeedResult(
+                seeded=False,
+                message=f"[ERROR] Runner previous-state seed blocked: {exc}",
+                snapshot_conflict=True,
             )
         except Exception as exc:
             return RunnerPreviousSeedResult(
@@ -105,17 +119,20 @@ class PortfolioStorePreviousStateSeeder:
         return config_path.parent / path
 
     @classmethod
-    def _load_bt_snapshots(cls, decisions_dir: Path | None) -> dict[str, dict[str, float]]:
+    def _load_bt_snapshots(cls, decisions_dir: Path | None, *, signals: dict[str, str] | None = None) -> dict[str, dict[str, float]]:
         """Return complete snapshots while preserving missing versus explicit empty."""
         if decisions_dir is None or not decisions_dir.exists():
             return {}
 
         snapshots: dict[str, dict[str, float]] = {}
+        confirmed_signals: dict[str, str] = {}
         for path in sorted(decisions_dir.glob("BT_*.json")):
             try:
                 with path.open("r", encoding="utf-8") as file_obj:
                     payload = json.load(file_obj)
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError, RecursionError):
+                continue
+            if not isinstance(payload, dict):
                 continue
 
             as_of = payload.get("as_of")
@@ -125,14 +142,46 @@ class PortfolioStorePreviousStateSeeder:
             weights = cls._bundle_weights_value(payload)
             if weights is None:
                 continue
+            signal = None
             if "execution_date" in payload:
                 execution_date = payload["execution_date"]
                 if (payload.get("execution_status") != "validated_model_close"
                         or not isinstance(execution_date, str) or not execution_date.strip()):
                     continue
+                signal = payload.get("signal_as_of")
                 as_of = execution_date
-            snapshots[as_of.strip()] = cls._normalize_bundle_weights(weights)
+            elif payload.get("execution_status") not in (None, "validated_model_close"):
+                continue
+            try:
+                snapshot_day = date.fromisoformat(as_of.strip())
+            except ValueError:
+                continue
+            key = snapshot_day.isoformat()
+            confirmed_signal = None
+            if isinstance(signal, str):
+                try:
+                    signal_day = date.fromisoformat(signal.strip())
+                except ValueError:
+                    pass
+                else:
+                    if signal_day < snapshot_day:
+                        confirmed_signal = signal_day.isoformat()
 
+            if key in confirmed_signals and confirmed_signal is None:
+                continue
+            normalized = cls._normalize_bundle_weights(weights)
+            if normalized is None:
+                continue
+            if key in confirmed_signals:
+                if (confirmed_signals[key], snapshots[key]) != (confirmed_signal, normalized):
+                    raise _ConfirmedSnapshotConflict(f"Conflicting confirmed D6 snapshots for execution date {key}")
+                continue
+            snapshots[key] = normalized
+            if confirmed_signal is not None:
+                confirmed_signals[key] = confirmed_signal
+
+        if signals is not None:
+            signals.update(confirmed_signals)
         return snapshots
 
     @staticmethod
@@ -144,18 +193,27 @@ class PortfolioStorePreviousStateSeeder:
         return None
 
     @staticmethod
-    def _normalize_bundle_weights(value: dict | list) -> dict[str, float]:
+    def _normalize_bundle_weights(value: dict | list) -> dict[str, float] | None:
         if isinstance(value, dict):
-            return {str(ticker): float(weight) for ticker, weight in value.items()}
+            items = value.items()
+        else:
+            if any(not isinstance(row, dict) for row in value):
+                return None
+            items = ((row.get("ticker"), row.get("weight")) for row in value)
 
         weights: dict[str, float] = {}
-        for item in value:
-            if not isinstance(item, dict):
-                continue
-            ticker = item.get("ticker")
-            weight = item.get("weight")
-            if ticker is not None and weight is not None:
-                weights[str(ticker)] = float(weight)
+        for ticker, raw_weight in items:
+            if not isinstance(ticker, str) or not ticker.strip() or ticker in weights:
+                return None
+            if isinstance(raw_weight, bool):
+                return None
+            try:
+                weight = float(raw_weight)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(weight) or weight < 0:
+                return None
+            weights[ticker] = weight
         return weights
 
     @classmethod
@@ -169,6 +227,7 @@ class PortfolioStorePreviousStateSeeder:
         portfolio_store_type: type,
         pandas_module: object,
         scratch_dir: Path | None = None,
+        signals: dict[str, str] | None = None,
     ) -> RunnerPreviousSeedResult:
         if not bt_snapshots and not bt_positions_path.exists():
             return RunnerPreviousSeedResult(
@@ -193,9 +252,16 @@ class PortfolioStorePreviousStateSeeder:
                     weights=weights,
                     pandas_module=pandas_module,
                 )
-                bt_store.save_positions(frame, snapshot_as_of=as_of)
+                signal = (signals or {}).get(as_of)
+                if signal is not None:
+                    bt_store.save_positions(frame, snapshot_as_of=as_of, signal_as_of=signal)
+                else:
+                    bt_store.save_positions(frame, snapshot_as_of=as_of)
 
-            previous_snapshot = bt_store.load_positions_snapshot_before(runner_as_of)
+            bound = runner_as_of
+            if runner_as_of in (signals or {}):
+                bound = (pandas_module.Timestamp(runner_as_of) + pandas_module.Timedelta(days=1)).date().isoformat()
+            previous_snapshot = bt_store.load_positions_snapshot_before(bound)
 
         if previous_snapshot is None:
             return RunnerPreviousSeedResult(
@@ -212,9 +278,12 @@ class PortfolioStorePreviousStateSeeder:
                 "Runner PortfolioStore path mismatch: "
                 f"expected {runner_positions_path}, got {runner_store.positions_path}"
             )
+        signal = getattr(previous_snapshot, "signal_as_of", None)
+        metadata = {"signal_as_of": signal, "origin": "BT"} if signal is not None else {}
         runner_store.save_positions(
             previous_snapshot.positions,
             snapshot_as_of=previous_snapshot.as_of,
+            **metadata,
         )
 
         previous_as_of = previous_snapshot.as_of.strftime("%Y-%m-%d")

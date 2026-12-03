@@ -243,6 +243,13 @@ class BtRunAgent:
                     agent_input, point_resolution
                 )
                 warnings = warnings + (seed_result.message,)
+                if seed_result.snapshot_conflict:
+                    return self._failed_run_result(
+                        backtest=self._step_result(backtest_result.process_result, success=True),
+                        runner=StepResult(success=False, message="Runner blocked by conflicting BT snapshots"),
+                        compare_message=seed_result.message,
+                        warnings=warnings,
+                    )
 
             before = self._bundle_versions("RUN")
             runner_result = self._run_runner_tool.execute(

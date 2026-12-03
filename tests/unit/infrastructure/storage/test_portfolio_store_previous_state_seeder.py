@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -168,6 +169,74 @@ def test_mixed_history_does_not_fall_back_past_explicit_empty(
     assert result.previous_as_of == "2025-10-31"
     snapshot = runner_store.load_positions_snapshot_before("2025-11-15")
     assert snapshot is not None and snapshot.positions.empty
+
+
+def test_identical_confirmed_snapshots_are_idempotent(tmp_path):
+    bundle = {
+        "as_of": "2025-08-29", "signal_as_of": "2025-08-29", "execution_date": "2025-09-02",
+        "execution_status": "validated_model_close",
+    }
+    (tmp_path / "BT_01.json").write_text(json.dumps(dict(bundle, new_weights={"CASH": 1})), encoding="utf-8")
+    (tmp_path / "BT_02.json").write_text(
+        json.dumps(dict(bundle, positions=[{"ticker": "CASH", "weight": 1.0}])), encoding="utf-8")
+    signals = {}
+    snapshots = PortfolioStorePreviousStateSeeder._load_bt_snapshots(tmp_path, signals=signals)
+    assert snapshots == {"2025-09-02": {"CASH": 1.0}}
+    assert signals == {"2025-09-02": "2025-08-29"}
+
+
+@pytest.mark.parametrize("differences", [
+    {"new_weights": {"AAPL": 1.0}},
+    {"new_weights": {}},
+    {"signal_as_of": "2025-08-28"},
+])
+def test_confirmed_snapshot_conflict_leaves_runner_unchanged(tmp_path, portfolio_store_type, differences):
+    seeder, request, store = _arrange(tmp_path, portfolio_store_type, snapshots={})
+    store.save_positions(
+        pd.DataFrame([{"as_of": "2025-09-02", "ticker": "EXISTING", "weight": 1.0}]),
+        snapshot_as_of="2025-09-02",
+    )
+    before = (store.positions_path.read_bytes(), store.snapshots_path.read_bytes())
+    bundle = {
+        "as_of": "2025-08-29", "signal_as_of": "2025-08-29", "execution_date": "2025-09-02",
+        "execution_status": "validated_model_close", "new_weights": {"CASH": 1.0},
+    }
+    (request.decisions_dir / "BT_01.json").write_text(json.dumps(bundle), encoding="utf-8")
+    (request.decisions_dir / "BT_02.json").write_text(
+        json.dumps(dict(bundle, **differences)), encoding="utf-8")
+
+    result = seeder.seed(request)
+
+    assert not result.seeded and result.snapshot_conflict
+    assert "Conflicting confirmed D6 snapshots for execution date 2025-09-02" in result.message
+    assert (store.positions_path.read_bytes(), store.snapshots_path.read_bytes()) == before
+
+
+def test_legacy_fallback_keeps_explicit_empty_and_ignores_unknown(tmp_path, portfolio_store_type):
+    seeder, request, store = _arrange(tmp_path, portfolio_store_type, snapshots={"2025-09-30": {}})
+    (request.decisions_dir / "BT_unknown.json").write_text(
+        json.dumps({"as_of": "2025-10-01"}), encoding="utf-8")
+    result = seeder.seed(request)
+    assert result.seeded and not result.snapshot_conflict
+    assert result.previous_as_of == "2025-09-30"
+    assert store.load_positions_snapshot_before("2025-10-08").positions.empty
+
+
+@pytest.mark.parametrize("positions", [[{"ticker": "AAPL"}], [{"ticker": "AAPL", "weight": 1}, {}]])
+def test_incomplete_confirmed_list_does_not_replace_valid_legacy(tmp_path, positions):
+    (tmp_path / "BT_01.json").write_text(
+        json.dumps({"as_of": "2025-09-02", "new_weights": {"CASH": 1.0}}), encoding="utf-8")
+    (tmp_path / "BT_02.json").write_text(
+        json.dumps({
+            "as_of": "2025-08-29", "signal_as_of": "2025-08-29", "execution_date": "2025-09-02",
+            "execution_status": "validated_model_close", "positions": positions,
+        }), encoding="utf-8")
+
+    signals = {}
+    snapshots = PortfolioStorePreviousStateSeeder._load_bt_snapshots(tmp_path, signals=signals)
+
+    assert snapshots == {"2025-09-02": {"CASH": 1.0}}
+    assert signals == {}
 
 
 def _arrange(

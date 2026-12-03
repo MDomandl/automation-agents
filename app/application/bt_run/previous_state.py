@@ -23,6 +23,7 @@ class RunnerPreviousSeedResult:
     message: str
     previous_as_of: str | None = None
     row_count: int = 0
+    snapshot_conflict: bool = False
 
 
 class RunnerPreviousStateSeeder(Protocol):

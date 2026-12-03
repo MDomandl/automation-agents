@@ -224,6 +224,52 @@ def test_ao_seeds_only_the_run_specific_offline_store(workflow, configured):
         assert any("requires isolated" in message for message in result.warnings)
 
 
+@pytest.mark.parametrize("malformed_first", [False, True])
+@pytest.mark.parametrize("malformed_bundle", [
+    b'{"as_of": "2025-04-01", "new_weights": {"AAA": "n/a"}}',
+    b"[]",
+    b"\xff",
+], ids=["invalid-weight", "non-object", "invalid-utf8"])
+def test_ao_blocks_runner_and_comparison_on_snapshot_conflict(workflow, malformed_first, malformed_bundle):
+    import pandas as pd
+    from aktien_oop.store import PortfolioStore
+    from app.infrastructure.storage.portfolio_store_previous_state_seeder import PortfolioStorePreviousStateSeeder
+
+    root = workflow.bt.folder.parent
+    decisions = workflow.bt.folder
+    config = root / "parity.toml"
+    config.write_text("top_k = 12\nbuffer_k = 3\nsave_dir = 'state'\nas_of = '2025-04-30'\n", encoding="utf-8")
+    store = PortfolioStore(root / "state")
+    store.save_positions(pd.DataFrame([{"as_of": "2025-04-01", "ticker": "AAA", "weight": 1.0}]),
+                         snapshot_as_of="2025-04-01")
+    before = (store.positions_path.read_bytes(), store.snapshots_path.read_bytes())
+    bundle = {
+        "as_of": "2025-03-31", "signal_as_of": "2025-03-31", "execution_date": "2025-04-01",
+        "execution_status": "validated_model_close",
+    }
+    (decisions / "BT_01.json").write_text(json.dumps(dict(bundle, new_weights={})), encoding="utf-8")
+    (decisions / "BT_02.json").write_text(
+        json.dumps(dict(bundle, new_weights={"CASH": 1.0})), encoding="utf-8")
+    legacy_name = "BT_00.json" if malformed_first else "BT_03.json"
+    (decisions / legacy_name).write_bytes(malformed_bundle)
+    workflow.agent._runner_previous_state_seeder = PortfolioStorePreviousStateSeeder(PortfolioStore, pd)
+    workflow.agent._compare_config_tool = SimpleNamespace(execute=lambda _: SimpleNamespace(differences=()))
+    request = replace(
+        workflow.request,
+        price_package=None,
+        seed_runner_previous_from_backtest=True,
+        backtest_input=replace(workflow.request.backtest_input, config_path=config),
+        runner_input=replace(workflow.request.runner_input, config_path=config),
+    )
+
+    result = workflow.agent.execute(request)
+
+    assert not result.success and result.backtest.success and not result.runner.success
+    assert "Conflicting confirmed D6 snapshots for execution date 2025-04-01" in result.compare.message
+    assert workflow.run.inputs == [] and workflow.compare.calls == 0
+    assert (store.positions_path.read_bytes(), store.snapshots_path.read_bytes()) == before
+
+
 def test_ao_cli_requires_a_complete_pin_and_research_mode(tmp_path, m1_isolation):
     package_args = ["--price-package", str(tmp_path / "package")]
     id_args = ["--dataset-id", DATASET]
