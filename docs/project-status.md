@@ -8,7 +8,12 @@ Kurzer Einstiegspunkt fuer neue oder zurueckkehrende Entwickler. Die fachliche L
 
 ## Aktueller Projektstand
 
-Der letzte dokumentierte Stand ist `09.70 Phase-9-Zwischenabschluss` in `docs/strategy_analysis.md`.
+**M1 „Berechnungssicherheit“ ist im nachgewiesenen technischen Umfang abgeschlossen.**
+Der [M1.95-Abschluss](https://github.com/MDomandl/KiAgents/blob/main/aktien_oop/docs/m1-completion.md)
+hält die Abnahmenachweise, Geltungsgrenzen und Übergabe an M2 fest.
+
+Der letzte dokumentierte Stand der früheren Strategieanalyse ist
+`09.70 Phase-9-Zwischenabschluss` in `docs/strategy_analysis.md`.
 
 Phase 9 ist dokumentarisch zwischenabgeschlossen. Sie hat Zielbild, Datenmodell, Quellenstrategie und Sicherheitsgrenzen fuer eine spaetere historische `balanced_v1`-Positionsdatenbasis geklaert. Es wurde bewusst keine technische Umsetzung gestartet und keine historische Datenbasis erzeugt.
 
