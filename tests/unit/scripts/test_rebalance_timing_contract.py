@@ -370,7 +370,9 @@ def test_real_bt_and_runner_have_equal_times_and_choices_after_future_shocks(run
     future.loc[r.execution:, "AAA"] /= 2
     r.install(future)
     r.tester(bt_out, "2025-07-08").run()
-    r.runner(run_out, r.signal, available="2025-07-08").run()
+    runner = r.runner(run_out, r.signal, available="2025-07-08")
+    runner.store.save_positions(pd.DataFrame([{"as_of": "2025-06-27", "ticker": "CASH", "weight": 1.0}]))
+    runner.run()
     bt_result, = r.bundles(bt_out, "BT")
     run_result, = r.bundles(run_out, "RUN")
     for name in ("signal_as_of", "decision_time", "execution_date", "execution_time", "new_weights"):
@@ -458,7 +460,9 @@ def test_legacy_gate_and_volatility_for_today_use_only_previous_information(modu
 def test_pending_event_is_processed_before_next_signal(runtime, tmp_path):
     r = runtime
     folder = tmp_path / "runner"
-    r.runner(folder, r.signal).run()
+    runner = r.runner(folder, r.signal)
+    runner.store.save_positions(pd.DataFrame([{"as_of": "2025-06-27", "ticker": "CASH", "weight": 1.0}]))
+    runner.run()
     r.runner(folder, "2025-07-11").run()
     event, = r.bundles(folder, "RUN")
     assert event["execution_date"] == r.execution
@@ -467,6 +471,52 @@ def test_pending_event_is_processed_before_next_signal(runtime, tmp_path):
     r.runner(folder, "2025-07-11").run()
     assert (folder / "RUN_timing_pending_2025-07-11.json").exists()
     assert len(r.bundles(folder, "RUN")) == 1
+
+
+@pytest.mark.parametrize("old_pending", [False, True])
+def test_unknown_start_target_does_not_preempt_next_signal_with_known_start(runtime, tmp_path, old_pending):
+    r = runtime
+    folder = tmp_path / "runner"
+    r.runner(folder, r.signal).run()
+    target, = folder.glob("RUN_target_timing_pending_*.json")
+    assert json.loads(target.read_text())["previous_state_known"] is False
+    assert not list(folder.glob("RUN_timing_pending_*.json"))
+    if old_pending:
+        payload = json.loads(target.read_text())
+        payload.pop("previous_state_known")
+        (folder / f"RUN_timing_pending_{r.signal}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    next_runner = r.runner(folder, "2025-07-11")
+    next_runner.store.save_positions(
+        pd.DataFrame([{"as_of": "2025-07-08", "ticker": "CASH", "weight": 1.0}]),
+        signal_as_of="2025-07-03", origin="synthetic_cash",
+    )
+    next_runner.run()
+    assert not r.bundles(folder, "RUN")
+    assert (folder / "RUN_timing_pending_2025-07-11.json").is_file()
+    r.runner(folder, "2025-07-15").run()
+    confirmed, = r.bundles(folder, "RUN")
+    assert confirmed["signal_as_of"] == "2025-07-11"
+    assert confirmed["old_weights"] == {"CASH": 1.0}
+
+
+def test_old_pending_with_known_weights_is_checked_if_snapshot_has_disappeared(runtime, modules, tmp_path):
+    r = runtime
+    folder = tmp_path / "runner"
+    runner = r.runner(folder, r.signal)
+    runner.store.save_positions(pd.DataFrame([{"as_of": "2025-06-27", "ticker": "CASH", "weight": 1.0}]))
+    runner.run()
+    pending = folder / f"RUN_timing_pending_{r.signal}.json"
+    payload = json.loads(pending.read_text())
+    payload.pop("previous_state_known")
+    pending.write_text(json.dumps(payload), encoding="utf-8")
+    runner.store.positions_path.unlink()
+    runner.store.snapshots_path.unlink()
+
+    with pytest.raises(modules.core_calc.DataQualityError, match="SIGNAL_CHANGED_SINCE_PROPOSAL"):
+        r.runner(folder, "2025-07-11").run()
+    assert not r.bundles(folder, "RUN")
+    assert not (folder / "RUN_timing_pending_2025-07-11.json").exists()
 
 
 def test_legacy_snapshot_on_the_execution_date_is_never_overwritten(runtime, modules, tmp_path):

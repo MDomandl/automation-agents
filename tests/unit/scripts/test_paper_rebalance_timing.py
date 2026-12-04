@@ -308,19 +308,22 @@ def test_paper_cli_does_not_seed_over_confirmed_previous_positions(
 
 
 
-def test_first_confirmed_target_without_previous_positions_has_no_weight_deltas(
+def test_paper_without_previous_positions_cannot_confirm_or_report_trades(
     paper_workflow,
 ):
     context, run, instance, _ = paper_workflow
     instance.store.positions_path.unlink()
     instance.store.snapshots_path.unlink()
     (result,), errors = run()
-    assert not errors
+    assert errors == ["UNKNOWN_PREVIOUS_STATE"]
+    assert not result.success and not result.runner.success and not result.compare.success
     artifact = build_paper_run_artifact(context, result)
-    assert artifact["decision_confirmed"] is True
-    assert artifact["target_positions"] == {"AAA": 1.0}
+    assert artifact["decision_status"] == "runner_failed"
+    assert artifact["decision_confirmed"] is False
+    assert artifact["target_positions"] is None
     assert artifact["previous_positions"] is None
     assert artifact["buy_proposals"] == artifact["sell_proposals"] == artifact["hold_proposals"] == []
+    assert not instance.store.positions_path.exists() and not instance.store.snapshots_path.exists()
 
 
 def test_invalid_confirmed_timing_evidence_cannot_produce_a_proposal(paper_workflow):

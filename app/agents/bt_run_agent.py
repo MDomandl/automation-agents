@@ -246,7 +246,7 @@ class BtRunAgent:
                 if seed_result.snapshot_conflict:
                     return self._failed_run_result(
                         backtest=self._step_result(backtest_result.process_result, success=True),
-                        runner=StepResult(success=False, message="Runner blocked by conflicting BT snapshots"),
+                        runner=StepResult(success=False, message="Runner blocked by a snapshot conflict"),
                         compare_message=seed_result.message,
                         warnings=warnings,
                     )

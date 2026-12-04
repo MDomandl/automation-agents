@@ -270,6 +270,65 @@ def test_ao_blocks_runner_and_comparison_on_snapshot_conflict(workflow, malforme
     assert (store.positions_path.read_bytes(), store.snapshots_path.read_bytes()) == before
 
 
+@pytest.mark.parametrize(("origin", "signal", "existing_weights", "agrees", "pending_write"), [
+    ("RUN", "2025-03-31", {"AAA": 0.6, "CASH": 0.4000000000000001}, True, False),
+    ("BT", "2025-03-31", {"AAA": 0.6, "CASH": 0.4}, True, False),
+    ("RUN", "2025-03-31", {"CASH": 1.0}, False, False),
+    ("RUN", "2025-03-31", {"CASH": 1.0}, False, True),
+    ("RUN", "2025-03-31", {}, False, False),
+    ("RUN", "2025-03-28", {"AAA": 0.6, "CASH": 0.4}, False, False),
+    ("RUN", None, {"AAA": 0.6, "CASH": 0.4}, False, False),
+    (None, None, {"AAA": 0.6, "CASH": 0.4}, False, False),
+    ("synthetic_cash", "2025-03-31", {"AAA": 0.6, "CASH": 0.4}, False, False),
+])
+def test_ao_seed_compares_existing_snapshot_before_running(
+    workflow, m1_isolation, origin, signal, existing_weights, agrees, pending_write,
+):
+    import pandas as pd
+    from aktien_oop.store import PortfolioStore
+    from app.infrastructure.storage.portfolio_store_previous_state_seeder import PortfolioStorePreviousStateSeeder
+
+    root = workflow.bt.folder.parent
+    config = root / "parity.toml"
+    config.write_text("top_k = 12\nbuffer_k = 3\nsave_dir = 'state'\nas_of = '2025-04-30'\n", encoding="utf-8")
+    store = PortfolioStore(root / "state")
+    positions = pd.DataFrame(
+        [("2025-04-01", ticker, weight) for ticker, weight in reversed(list(existing_weights.items()))],
+        columns=["as_of", "ticker", "weight"],
+    )
+    store.save_positions(positions, snapshot_as_of="2025-04-01", signal_as_of=signal, origin=origin)
+    if pending_write:
+        store.positions_path.replace(store.positions_pending_path)
+        store.snapshots_path.replace(store.snapshots_pending_path)
+    before = {path.name: path.read_bytes() for path in store.save_dir.glob("portfolio_*")}
+    bundle = {
+        "as_of": "2025-03-31", "signal_as_of": "2025-03-31", "execution_date": "2025-04-01",
+        "execution_status": "validated_model_close", "new_weights": {"AAA": 0.6, "CASH": 0.4},
+    }
+    (workflow.bt.folder / "BT_01.json").write_text(json.dumps(bundle), encoding="utf-8")
+    workflow.agent._runner_previous_state_seeder = PortfolioStorePreviousStateSeeder(PortfolioStore, pd)
+    workflow.agent._compare_config_tool = SimpleNamespace(execute=lambda _: SimpleNamespace(differences=()))
+    request = replace(
+        workflow.request,
+        price_package=None,
+        seed_runner_previous_from_backtest=True,
+        backtest_input=replace(workflow.request.backtest_input, config_path=config),
+        runner_input=replace(workflow.request.runner_input, config_path=config),
+    )
+
+    for attempt in (1, 2):
+        result = workflow.agent.execute(request)
+        assert result.backtest.success
+        assert {path.name: path.read_bytes() for path in store.save_dir.glob("portfolio_*")} == before
+        if agrees:
+            assert any("Existing snapshot agrees with BT seed" in warning for warning in result.warnings)
+            assert len(workflow.run.inputs) == attempt
+        else:
+            assert not result.success and not result.runner.success
+            assert "BT seed conflicts with stored snapshot for execution date 2025-04-01" in result.compare.message
+            assert workflow.run.inputs == [] and workflow.compare.calls == 0
+
+
 def test_ao_cli_requires_a_complete_pin_and_research_mode(tmp_path, m1_isolation):
     package_args = ["--price-package", str(tmp_path / "package")]
     id_args = ["--dataset-id", DATASET]

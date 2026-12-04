@@ -123,9 +123,20 @@ def check_same_data(bt, run, dataset_id):
     assert bt["sectors"] == run["sectors"]
 
 
+def seed_cash_start(root, dataset_id):
+    import pandas as pd
+    from aktien_oop.store import PortfolioStore
+
+    store = PortfolioStore(root / "RUN" / dataset_id.replace("sha256:", "offline-"))
+    store.save_positions(pd.DataFrame([{"as_of": "2025-03-03", "ticker": "CASH", "weight": 1.0}]),
+                         snapshot_as_of="2025-03-03")
+    return store
+
+
 def test_real_entry_points_share_synthetic_signal_regime_and_execution(apps, make_package, m1_isolation,
                                                                monkeypatch, capsys):
     package, pin = make_package()
+    seed_cash_start(m1_isolation.root, pin)
     evidence = []
     for app, kind in zip(apps, ("BT", "RUN"), strict=True):
         receipt, error = invoke(app, kind, monkeypatch, capsys, m1_isolation.root, package, pin)
@@ -149,35 +160,78 @@ def test_pending_has_no_execution_price_then_confirms_at_d6(apps, make_package, 
                                                          monkeypatch, capsys):
     package, pin = make_package()
     root = m1_isolation.root
+    store = seed_cash_start(root, pin)
+    before = (store.positions_path.read_bytes(), store.snapshots_path.read_bytes())
     receipt, error = invoke(apps[1], "RUN", monkeypatch, capsys, root, package, pin, execute=None)
     assert error is None
     assert receipt["execution_status"] == "pending" and receipt["decision_confirmed"] is False
     assert not any(item["use"] == "execution" for item in receipt["windows"])
     pending, = (root / "RUN" / pin.replace("sha256:", "offline-")).glob("RUN_timing_pending_*.json")
     assert json.loads(pending.read_text(encoding="utf-8"))["dataset_id"] == pin
+    assert (store.positions_path.read_bytes(), store.snapshots_path.read_bytes()) == before
     assert not (root / "RUN-decisions").exists()
     receipt, error = invoke(apps[1], "RUN", monkeypatch, capsys, root, package, pin)
     assert error is None
     assert receipt["execution_status"] == "validated_model_close"
+    assert receipt["decision_confirmed"] is True
+    assert store.load_latest_positions_snapshot().origin == "RUN"
     assert not pending.exists()
     assert not m1_isolation.caches
 
 
+@pytest.mark.parametrize("known_start", [False, True])
 def test_missing_execution_price_cannot_consume_pending_state(apps, make_package, m1_isolation,
-                                                            monkeypatch, capsys):
+                                                            monkeypatch, capsys, known_start):
     package, pin = make_package(gap=("AAA", "2025-05-01"))
     root = m1_isolation.root
+    state = root / "RUN" / pin.replace("sha256:", "offline-")
+    if known_start:
+        seed_cash_start(root, pin)
+    persisted_before = {path.name: path.read_bytes() for path in state.glob("portfolio_*.csv")}
     receipt, error = invoke(apps[1], "RUN", monkeypatch, capsys, root, package, pin, execute=None)
     assert error is None and receipt["execution_status"] == "pending"
-    state = root / "RUN" / pin.replace("sha256:", "offline-")
-    pending, = state.glob("RUN_timing_pending_*.json")
+    pending, = state.glob("RUN_timing_pending_*.json" if known_start else "RUN_target_timing_pending_*.json")
     before = pending.read_bytes()
     receipt, error = invoke(apps[1], "RUN", monkeypatch, capsys, root, package, pin)
     assert receipt["status"] == "blocked" and receipt["decision_confirmed"] is False
     assert [item["code"] for item in error.diagnostics] == ["PACKAGE_MISSING_PRICE"]
     assert pending.read_bytes() == before
-    assert not list(state.glob("portfolio_*.csv"))
+    assert {path.name: path.read_bytes() for path in state.glob("portfolio_*.csv")} == persisted_before
     assert not m1_isolation.caches
+
+
+def test_unknown_start_remains_unconfirmed_on_pending_and_repeated_execution(
+    apps, make_package, m1_isolation, monkeypatch, capsys,
+):
+    package, pin = make_package()
+    root = m1_isolation.root
+    receipt, error = invoke(apps[1], "RUN", monkeypatch, capsys, root, package, pin, execute=None)
+    assert error is None and receipt["execution_status"] == "pending"
+    assert receipt["decision_confirmed"] is False
+    assert not any(item["use"] == "execution" for item in receipt["windows"])
+    state = root / "RUN" / pin.replace("sha256:", "offline-")
+    pending, = state.glob("RUN_target_timing_pending_*.json")
+    assert not list(state.glob("RUN_timing_pending_*.json"))
+    before = pending.read_bytes()
+    proposal = json.loads(before)
+    assert proposal["target_weights"] and proposal["decision_confirmed"] is False
+    assert proposal["previous_state_known"] is False
+
+    for _ in range(2):
+        receipt, error = invoke(apps[1], "RUN", monkeypatch, capsys, root, package, pin)
+        assert receipt["status"] == "blocked" and receipt["decision_confirmed"] is False
+        assert [item["code"] for item in error.diagnostics] == ["UNKNOWN_PREVIOUS_STATE"]
+        assert pending.read_bytes() == before
+        assert not list(state.glob("portfolio_*.csv"))
+        assert not list((root / "RUN-decisions").glob("RUN_*.json"))
+
+    # Older pinned runs stored this proposal under the regular pending name.
+    proposal.pop("previous_state_known")
+    (state / "RUN_timing_pending_2025-04-30.json").write_text(json.dumps(proposal), encoding="utf-8")
+    store = seed_cash_start(root, pin)
+    receipt, error = invoke(apps[1], "RUN", monkeypatch, capsys, root, package, pin)
+    assert error is None and receipt["decision_confirmed"] is True
+    assert store.load_latest_positions_snapshot().origin == "RUN"
 
 
 def test_bt_valuation_and_enabled_legacy_diagnostic_use_the_package(apps, make_package, m1_isolation,
@@ -238,6 +292,7 @@ def test_real_ap2a_reference(apps, m1_isolation, monkeypatch, capsys):
         pytest.skip("Set AKTIEN_OOP_AP2A_PACKAGE to the verified local AP2a working copy")
     package = m1_isolation.root / "package"
     copytree(Path(source), package)
+    seed_cash_start(m1_isolation.root, AP2A_ID)
     receipts = []
     for app, kind in zip(apps, ("BT", "RUN"), strict=True):
         receipt, error = invoke(app, kind, monkeypatch, capsys, m1_isolation.root, package, AP2A_ID,
@@ -259,7 +314,8 @@ def test_real_ap2a_reference(apps, m1_isolation, monkeypatch, capsys):
     assert not m1_isolation.caches
 
 
-def test_real_ap2a_ao_chain(apps, m1_isolation, monkeypatch, capsys):
+def test_real_ap2a_ao_chain_blocks_unknown_start(apps, m1_isolation, monkeypatch):
+    from aktien_oop.market_data_validation import DataQualityError
     from app.bootstrap import bt_run_container
     from app.infrastructure.process.subprocess_runner import ProcessResult
     from scripts import run_bt_run_agent as ao
@@ -279,8 +335,14 @@ def test_real_ap2a_ao_chain(apps, m1_isolation, monkeypatch, capsys):
             out, err = StringIO(), StringIO()
             with monkeypatch.context() as child, redirect_stdout(out), redirect_stderr(err):
                 child.setattr(sys, "argv", list(command[2:]))
-                app.main()
-            return ProcessResult(tuple(command), 0, out.getvalue(), err.getvalue(), str(cwd), 0.0)
+                try:
+                    app.main()
+                except DataQualityError as error:
+                    print(error, file=sys.stderr)
+                    returncode = 1
+                else:
+                    returncode = 0
+            return ProcessResult(tuple(command), returncode, out.getvalue(), err.getvalue(), str(cwd), 0.0)
 
     monkeypatch.setattr(bt_run_container, "SubprocessRunner", InProcessRunner)
     monkeypatch.setattr(ao, "_offline_output_root", lambda pin, override: root / "ao")
@@ -288,19 +350,28 @@ def test_real_ap2a_ao_chain(apps, m1_isolation, monkeypatch, capsys):
         "AO", "--price-package", str(package), "--dataset-id", AP2A_ID,
         "--start", "2025-06-25", "--end", "2025-07-01",
     ])
-    ao.main()
+    with pytest.raises(SystemExit) as stopped:
+        ao.main()
+    assert stopped.value.code == 1
     manifest_path, = (root / "ao").glob("*/run_manifest.json")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     evidence = manifest["price_package"]
-    assert evidence["status"] == "verified" and evidence["expected_dataset_id"] == AP2A_ID
+    assert evidence["expected_dataset_id"] == AP2A_ID
+    assert manifest["backtest"]["success"] is True
+    assert manifest["success"] is manifest["runner"]["success"] is manifest["compare"]["success"] is False
+    assert manifest["runner"]["returncode"] == 1
     bt, = evidence["process_receipts"]["BT"]
     run, = evidence["process_receipts"]["RUN"]
     assert bt["dataset_id"] == run["dataset_id"] == AP2A_ID
+    assert run["status"] == "blocked" and run["decision_confirmed"] is False
+    assert [item["code"] for item in run["diagnostics"]] == ["UNKNOWN_PREVIOUS_STATE"]
     assert bt["execution_available_at"] == run["execution_available_at"] == "2025-07-02T04:00:00+00:00"
     for use in ("regime", "signal"):
         assert [x for x in bt["windows"] if x["use"] == use] == [
             x for x in run["windows"] if x["use"] == use
         ]
+    assert not list(manifest_path.parent.rglob("portfolio_*.csv"))
+    assert not list(Path(manifest["decisions_dir"]).glob("RUN_*.json"))
     assert not m1_isolation.caches
 
 @pytest.mark.parametrize("profile_name", ["conservative_v1", "balanced_v1", "offensive_v1"])

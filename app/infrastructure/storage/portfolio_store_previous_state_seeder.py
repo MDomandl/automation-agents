@@ -16,7 +16,7 @@ from app.application.bt_run.previous_state import (
 
 
 class _ConfirmedSnapshotConflict(ValueError):
-    """Confirmed bundles disagree about the state on one execution date."""
+    """Snapshot evidence disagrees about the state on one execution date."""
 
 
 class PortfolioStorePreviousStateSeeder:
@@ -272,13 +272,34 @@ class PortfolioStorePreviousStateSeeder:
                 ),
             )
 
-        runner_store = portfolio_store_type(runner_positions_path.parent)
+        # Inspect the logical snapshot without moving any journal files on conflict.
+        runner_store = portfolio_store_type(runner_positions_path.parent, recover_pending=False)
         if Path(runner_store.positions_path) != runner_positions_path:
             raise ValueError(
                 "Runner PortfolioStore path mismatch: "
                 f"expected {runner_positions_path}, got {runner_store.positions_path}"
             )
         signal = getattr(previous_snapshot, "signal_as_of", None)
+        next_day = (previous_snapshot.as_of + pandas_module.Timedelta(days=1)).date().isoformat()
+        existing = runner_store.load_positions_snapshot_before(next_day)
+        previous_as_of = previous_snapshot.as_of.date().isoformat()
+        row_count = len(previous_snapshot.positions)
+        if existing is not None and existing.as_of == previous_snapshot.as_of:
+            existing_signal = getattr(existing, "signal_as_of", None)
+            origin = getattr(existing, "origin", None)
+            if signal is not None or existing_signal is not None or origin is not None:
+                if (signal is None or existing_signal != signal or origin not in ("RUN", "BT")
+                        or not cls._same_confirmed_positions(existing.positions, previous_snapshot.positions,
+                                                             previous_as_of)):
+                    raise _ConfirmedSnapshotConflict(
+                        f"BT seed conflicts with stored snapshot for execution date {previous_as_of}"
+                    )
+                return RunnerPreviousSeedResult(
+                    seeded=True, previous_as_of=previous_as_of, row_count=row_count,
+                    message=f"[INFO] Existing snapshot agrees with BT seed for {previous_as_of}",
+                )
+
+        # An unmarked legacy seed may still replace an unmarked legacy row.
         metadata = {"signal_as_of": signal, "origin": "BT"} if signal is not None else {}
         runner_store.save_positions(
             previous_snapshot.positions,
@@ -286,8 +307,6 @@ class PortfolioStorePreviousStateSeeder:
             **metadata,
         )
 
-        previous_as_of = previous_snapshot.as_of.strftime("%Y-%m-%d")
-        row_count = len(previous_snapshot.positions)
         return RunnerPreviousSeedResult(
             seeded=True,
             previous_as_of=previous_as_of,
@@ -296,6 +315,28 @@ class PortfolioStorePreviousStateSeeder:
                 "[INFO] Runner previous-state seeded from backtest positions: "
                 f"runner_as_of={runner_as_of}, prev_as_of={previous_as_of}, rows={row_count}"
             ),
+        )
+
+    @classmethod
+    def _same_confirmed_positions(cls, left, right, as_of: str) -> bool:
+        from aktien_oop.core_calc import WEIGHT_BUDGET_TOLERANCE, validate_trade_weights
+        from aktien_oop.market_data_validation import DataQualityError
+
+        books = []
+        for positions in (left, right):
+            weights = cls._normalize_bundle_weights(positions.to_dict("records"))
+            if weights is None:
+                return False
+            try:
+                valid = validate_trade_weights(weights, as_of, "snapshot", require_complete=bool(weights),
+                                               normalize_symbols=True)
+            except DataQualityError:
+                return False
+            books.append({ticker: weight for ticker, weight in valid.items() if weight > 0.0})
+        first, second = books
+        return first.keys() == second.keys() and all(
+            math.isclose(weight, second[ticker], rel_tol=0.0, abs_tol=WEIGHT_BUDGET_TOLERANCE)
+            for ticker, weight in first.items()
         )
 
     @staticmethod

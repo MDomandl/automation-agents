@@ -22,7 +22,7 @@ class FakePositionsSnapshot:
 class FakePortfolioStore:
     _snapshots_by_dir: dict[Path, dict[str, pd.DataFrame]] = {}
 
-    def __init__(self, save_dir: Path):
+    def __init__(self, save_dir: Path, *, recover_pending: bool = True):
         self.save_dir = Path(save_dir)
         self.save_dir.mkdir(parents=True, exist_ok=True)
         self.positions_path = self.save_dir / "portfolio_positions.csv"
